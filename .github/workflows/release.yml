@@ -1,0 +1,122 @@
+# Releases an app on the cluster VM from the app's own repository: builds its
+# image, pushes it to the registry and pushes the release artifact that names
+# the image's digest, which Flux applies within a minute.
+#
+# The app's repository calls it from a job that grants `id-token: write` and
+# `contents: read`, on the branch its spec names:
+#
+#   jobs:
+#     release:
+#       permissions:
+#         id-token: write
+#         contents: read
+#       uses: Prodeko/release-workflow/.github/workflows/release.yml@main
+#       with:
+#         app: <app>
+#         image: <image>
+#         client-id: <client ID>
+#
+# `tofu -chdir=tofu/apps output releases` in Prodeko/infrastructure prints the
+# three values of each app.
+
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app's name in its spec.
+        required: true
+        type: string
+      image:
+        description: The app's repository in the registry, as its spec names it.
+        required: true
+        type: string
+      client-id:
+        description: The client ID of the app's release identity.
+        required: true
+        type: string
+      context:
+        description: The directory the image is built from.
+        default: .
+        type: string
+
+permissions: {}
+
+env:
+  REGISTRY_NAME: prodekoregistry
+  REGISTRY: prodekoregistry.azurecr.io
+  RELEASES: releases
+  APP: ${{ inputs.app }}
+  IMAGE: ${{ inputs.image }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    # Releases of one app reach the registry in the order they started.
+    concurrency:
+      group: release-${{ inputs.app }}
+      cancel-in-progress: false
+    steps:
+      # Every step of this job can log in to Azure as the app's identity,
+      # so each action is the commit that was read, not a tag that can move.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The build context must not carry the run's token into the image.
+          persist-credentials: false
+
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ inputs.client-id }}
+          tenant-id: 74a41ed8-db28-4b67-ad9d-d0d96a330706
+          subscription-id: ca8bb147-7f8b-4bf7-9832-6d0b568ca9e0
+
+      - name: Log in to the registry
+        run: az acr login --name "$REGISTRY_NAME"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ${{ inputs.context }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ inputs.image }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: fluxcd/flux2/action@efb8df68d7ecc2ad693d86f8472d27f6b65236ac # v2.10.2
+        with:
+          version: 2.10.2
+
+      - name: Push the release artifact
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The build gave no image digest: '$DIGEST'"
+            exit 1
+          fi
+
+          artifact=$(mktemp -d)
+          cat > "$artifact/release.yaml" <<EOF
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: release
+          data:
+            image_digest: $DIGEST
+          EOF
+
+          token=$(az acr login --name "$REGISTRY_NAME" --expose-token --query accessToken --output tsv)
+          echo "::add-mask::$token"
+          credentials="00000000-0000-0000-0000-000000000000:$token"
+          url="oci://$REGISTRY/$RELEASES/$APP"
+          version=$(date -u +%Y%m%dT%H%M%SZ)
+
+          flux push artifact "$url:$version" --path "$artifact" --source "$REGISTRY/$IMAGE" --revision "$GITHUB_SHA@$DIGEST" --creds "$credentials"
+          flux tag artifact "$url:$version" --tag latest --creds "$credentials"
