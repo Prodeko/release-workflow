@@ -40,6 +40,18 @@ on:
         description: The directory the image is built from.
         default: .
         type: string
+      dockerfile:
+        description: The Dockerfile's path from the repository's root. Empty means the Dockerfile in the context.
+        default: ""
+        type: string
+      build-args:
+        description: The build arguments, one NAME=value on each line. They end up in the image, so none may be a secret.
+        default: ""
+        type: string
+      postgres-image:
+        description: The Postgres image to run beside the build, at postgres://postgres:postgres@localhost:5432/postgres. Empty means none.
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -49,6 +61,9 @@ env:
   RELEASES: releases
   APP: ${{ inputs.app }}
   IMAGE: ${{ inputs.image }}
+  # Not the bare hash: a deploy outside the cluster may run the image by that
+  # tag, and two apps can build one commit into the same repository.
+  TAG: ${{ inputs.app }}-${{ github.sha }}
 
 jobs:
   release:
@@ -60,6 +75,23 @@ jobs:
     concurrency:
       group: release-${{ inputs.app }}
       cancel-in-progress: false
+    services:
+      postgres:
+        # GitHub starts no service whose image is empty.
+        image: ${{ inputs.postgres-image }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        # Without --host, the check passes on the server that the image runs
+        # on a socket while it creates the database, and then stops.
+        options: >-
+          --health-cmd "pg_isready --host localhost"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+        ports:
+          - 5432:5432
     steps:
       # Every step of this job can log in to Azure as the app's identity,
       # so each action is the commit that was read, not a tag that can move.
@@ -78,14 +110,22 @@ jobs:
         run: az acr login --name "$REGISTRY_NAME"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          # The builder is a container, and the build's host network is that
+          # container's. This makes it the runner's, where Postgres listens.
+          driver-opts: ${{ inputs.postgres-image && 'network=host' || '' }}
 
       - name: Build and push the image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          build-args: ${{ inputs.build-args }}
+          network: ${{ inputs.postgres-image && 'host' || '' }}
+          allow: ${{ inputs.postgres-image && 'network.host' || '' }}
           push: true
-          tags: ${{ env.REGISTRY }}/${{ inputs.image }}:${{ github.sha }}
+          tags: ${{ env.REGISTRY }}/${{ inputs.image }}:${{ env.TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -118,5 +158,5 @@ jobs:
           url="oci://$REGISTRY/$RELEASES/$APP"
           version=$(date -u +%Y%m%dT%H%M%SZ)
 
-          flux push artifact "$url:$version" --path "$artifact" --source "$REGISTRY/$IMAGE" --revision "$GITHUB_SHA@$DIGEST" --creds "$credentials"
+          flux push artifact "$url:$version" --path "$artifact" --source "$REGISTRY/$IMAGE" --revision "$TAG@$DIGEST" --creds "$credentials"
           flux tag artifact "$url:$version" --tag latest --creds "$credentials"
